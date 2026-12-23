@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Added
+
+- On Linux, `tern remote doctor` reports explicit firewall rejections of its UDP probe instead of a generic timeout.
+
 ## 1.0.1
 
 ### Breaking Changes

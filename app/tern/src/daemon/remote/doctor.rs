@@ -43,6 +43,9 @@ use stencil_net::{
 
 use super::{ConnectError, DenialStage, HostSpec, Options, client, profile, spec};
 
+#[cfg(target_os = "linux")]
+mod icmp;
+
 /// How long UDP gets to answer.
 const UDP_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the relay gets to answer, and to route to the host.
@@ -477,6 +480,10 @@ async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<String, String> {
 	let connecting = endpoint
 		.connect_with(config, addr, "tern")
 		.map_err(|e| e.to_string())?;
+	// Keep the error queue off noq's socket. The probe has its own source
+	// port, so it can explain silence but never contradict a QUIC response.
+	#[cfg(target_os = "linux")]
+	let probe = icmp::probe(addr);
 	let outcome = tokio::time::timeout(UDP_TIMEOUT, connecting).await;
 	if let Ok(Ok(conn)) = &outcome {
 		conn.close(0u32.into(), b"doctor");
@@ -490,7 +497,18 @@ async fn udp(addr: SocketAddr, trusted: Vec<String>) -> Result<String, String> {
 			Ok(alias.fingerprint())
 		},
 		(Some(presented), _) => Ok(presented.fingerprint),
-		(None, Err(_)) => Err(String::from("timeout")),
+		(None, Err(_) | Ok(Err(noq::ConnectionError::TimedOut))) => {
+			#[cfg(target_os = "linux")]
+			if let Some(reject) = probe.as_ref().and_then(icmp::rejection) {
+				return Err(stencil_i18n::tr!(
+					"daemon.remote_doctor.probe_prohibited",
+					sender = stencil_i18n::Arg::display(&reject.sender),
+					kind = stencil_i18n::Arg::display(&reject.kind),
+					code = stencil_i18n::Arg::display(&reject.code),
+				));
+			}
+			Err(String::from("timeout"))
+		},
 		(None, Ok(Err(error))) => Err(error.to_string()),
 		(None, Ok(Ok(_))) => {
 			Err(stencil_i18n::tr!("daemon.remote_doctor.host_presented_no_key",).into_owned())
@@ -2273,6 +2291,20 @@ mod tests {
 		assert_eq!(relay_check(&direct, &refused, false).status, Status::Warn);
 		let none = relay_check(&Infra::none(), &Err(RelayError::NoRelay), false);
 		assert_eq!(none.status, Status::Warn, "{none}");
+	}
+
+	#[tokio::test]
+	async fn udp_recognizes_a_host_that_answers_the_handshake() {
+		let host = stencil_net::NodeKey::generate_ephemeral().expect("host key");
+		let config = tls::server_config(&host, &profile::tls(UDP_TIMEOUT, true)).expect("config");
+		let server = noq::Endpoint::server(config, ([127, 0, 0, 1], 0).into()).expect("bind");
+		let addr = server.local_addr().expect("addr");
+		let accept = async { server.accept().await.expect("incoming").await };
+		let (answer, _) = tokio::join!(
+			udp(addr, vec![host.fingerprint().to_owned()]),
+			tokio::time::timeout(UDP_TIMEOUT, accept),
+		);
+		assert_eq!(answer.expect("host answered"), host.fingerprint());
 	}
 
 	#[test]

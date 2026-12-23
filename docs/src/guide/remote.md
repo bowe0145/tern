@@ -175,3 +175,8 @@ tests each step between this machine and the host on its own (the address,
 your keys, UDP to the port, the relay, the pinned host key and logging in)
 and prints `ok`, `warn`, `FAIL` with the fix, or `skip` for each. On the
 host, `tern remote doctor --host` checks the service's side.
+
+On Linux, if the host doesn't answer, the UDP check also reports explicit
+ICMP policy rejections of a separate probe to the same address and port.
+Check the firewall rules for your source address. A silent drop still looks
+like a timeout.
