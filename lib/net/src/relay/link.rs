@@ -62,7 +62,7 @@ use tokio_websockets::{ClientBuilder, Limits, MaybeTlsStream, Message, WebSocket
 use url::{Host, Url};
 
 use super::{
-	RelayError, RelayIdentity, RelayTarget, Relaying,
+	CloseFrame, RelayError, RelayIdentity, RelayTarget, Relaying,
 	proto::{
 		self, Frame, MAX_DATAGRAM, MAX_MESSAGE, MAX_SIGNAL, OFFER, PATH, PROTOCOL, PROTOCOL_V2,
 		PROTOCOL_V3, PROTOCOL_V4, max_send_to,
@@ -462,7 +462,7 @@ impl Reaching {
 							break Ok(());
 						}
 					},
-					Err(broadcast::error::RecvError::Closed) => break Err(RelayError::Ended),
+					Err(broadcast::error::RecvError::Closed) => break Err(RelayError::Ended(None)),
 				},
 				why = ended(up, *link) => break Err(why),
 			}
@@ -478,8 +478,8 @@ impl Reaching {
 /// that ended ([`RelayError::Ended`] without one).
 async fn ended(up: &mut watch::Receiver<LinkState>, link: u64) -> RelayError {
 	match up.wait_for(|state| !state.up || state.links != link).await {
-		Ok(state) => state.ended.clone().unwrap_or(RelayError::Ended),
-		Err(_) => RelayError::Ended,
+		Ok(state) => state.ended.clone().unwrap_or(RelayError::Ended(None)),
+		Err(_) => RelayError::Ended(None),
 	}
 }
 
@@ -876,14 +876,14 @@ impl RelayLink {
 					Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => if let Some(key) = known() {
 						return Ok(key);
 					},
-					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended),
+					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended(None)),
 				},
 				rejected = rejects.recv() => match rejected {
 					Ok(SignalReject { peer: rejected, kind: SignalRejectKind::NoPeer }) if rejected == peer => {
 						return Err(RelayError::NoPeer(peer));
 					},
 					Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {},
-					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended),
+					Err(broadcast::error::RecvError::Closed) => return Err(RelayError::Ended(None)),
 				},
 				why = ended(&mut up, link) => return Err(why),
 			}
@@ -1196,7 +1196,15 @@ async fn run(shared: Arc<Shared>) {
 				let began = Instant::now();
 				let ended = carry(&shared, link, version).await;
 				let welcomed = shared.status.lock().welcomed;
-				tracing::warn!(error = %ended, welcomed, relay = %shared.target.url, "the relay link ended");
+				let close = ended.close_frame();
+				tracing::warn!(
+					error = %ended,
+					close_code = close.map(|close| close.code),
+					close_reason = close.and_then(CloseFrame::shown_reason),
+					welcomed,
+					relay = %shared.target.url,
+					"the relay link ended"
+				);
 				failures = if welcomed && began.elapsed() >= SHORT_LIVED {
 					0
 				} else {
@@ -1210,7 +1218,17 @@ async fn run(shared: Arc<Shared>) {
 			Err(error) => {
 				failures += 1;
 				let wait = redial_after(&error, failures, false);
-				tracing::info!(error = %error, failures, retry_in = ?wait.0, relay = %shared.target.url, "cannot reach the relay");
+				let close = error.close_frame();
+				tracing::info!(
+					error = %error,
+					status = error.upgrade_status(),
+					close_code = close.map(|close| close.code),
+					close_reason = close.and_then(CloseFrame::shown_reason),
+					failures,
+					retry_in = ?wait.0,
+					relay = %shared.target.url,
+					"cannot reach the relay"
+				);
 				shared.status.lock().last_error = Some(error);
 				wait
 			},
@@ -1319,7 +1337,7 @@ async fn dial(shared: &Shared) -> Result<(WebSocketStream<Stream>, u8), RelayErr
 	}
 	let mut first = None;
 	while let Some(opened) = race.join_next().await {
-		let error = match opened.unwrap_or(Err(RelayError::Ended)) {
+		let error = match opened.unwrap_or(Err(RelayError::Ended(None))) {
 			Ok((stream, authority)) => match link_up(shared, stream, &authority).await {
 				Ok(up) => return Ok(up),
 				Err(error) if refused(&error) => return Err(error),
@@ -1329,7 +1347,7 @@ async fn dial(shared: &Shared) -> Result<(WebSocketStream<Stream>, u8), RelayErr
 		};
 		first.get_or_insert(error);
 	}
-	Err(first.unwrap_or(RelayError::Ended))
+	Err(first.unwrap_or(RelayError::Ended(None)))
 }
 
 /// Whether `error` is the relay's own answer, which another connection
@@ -1390,10 +1408,10 @@ async fn link_up(
 	loop {
 		let message = ws::next(&mut link)
 			.await
-			.ok_or(RelayError::Ended)?
+			.ok_or(RelayError::Ended(None))?
 			.map_err(|error| RelayError::Broken(Arc::new(error)))?;
 		if message.is_close() {
-			return Err(RelayError::Ended);
+			return Err(RelayError::Ended(CloseFrame::of(&message)));
 		}
 		if !message.is_binary() {
 			continue;
@@ -1447,10 +1465,10 @@ where
 				let message = match message {
 					Some(Ok(message)) => message,
 					Some(Err(error)) => return RelayError::Broken(Arc::new(error)),
-					None => return RelayError::Ended,
+					None => return RelayError::Ended(None),
 				};
 				if message.is_close() {
-					return RelayError::Ended;
+					return RelayError::Ended(CloseFrame::of(&message));
 				}
 				if message.is_binary() {
 					let message = Bytes::from(message.into_payload());
@@ -1679,16 +1697,16 @@ mod tests {
 		let secs = Duration::from_secs_f64;
 		// The quick steps: at once, then up to 2 s.
 		for failures in 0..QUICK_STEPS {
-			let (wait, soonest) = redial_after(&RelayError::Ended, failures, false);
+			let (wait, soonest) = redial_after(&RelayError::Ended(None), failures, false);
 			assert_eq!(wait, soonest, "{failures}");
 			assert!(wait <= secs(2.0), "{failures}: {wait:?}");
 		}
 		// Then doubling, jittered by up to a fifth.
-		let (wait, soonest) = redial_after(&RelayError::Ended, QUICK_STEPS, false);
+		let (wait, soonest) = redial_after(&RelayError::Ended(None), QUICK_STEPS, false);
 		assert!((secs(3.2)..=secs(4.0)).contains(&wait), "{wait:?}");
 		assert!(soonest <= secs(2.0), "{soonest:?}");
 		for failures in [QUICK_STEPS + REDIAL_DOUBLINGS, 1000, u32::MAX - 1] {
-			let (wait, soonest) = redial_after(&RelayError::Ended, failures, false);
+			let (wait, soonest) = redial_after(&RelayError::Ended(None), failures, false);
 			assert!((secs(51.2)..=secs(64.0)).contains(&wait), "{failures}: {wait:?}");
 			assert!(soonest <= secs(2.0), "{failures}: {soonest:?}");
 		}
@@ -1843,6 +1861,158 @@ mod tests {
 		});
 		assert!(queued, "the link is up");
 		assert!(matches!(ended, Ok(RelayError::Timeout(_))), "{ended:?}");
+	}
+
+	/// The log says why the relay ended a link, up or not yet, and with what
+	/// HTTP status it refused one. What the relay wrote stays on its line.
+	#[tokio::test]
+	async fn the_log_says_why_the_relay_ended_or_refused_a_link() {
+		use tokio::net::TcpListener;
+		use tokio_websockets::{CloseCode, ServerBuilder};
+
+		#[derive(Clone, Debug, Default)]
+		struct Event {
+			status:       Option<u64>,
+			close_code:   Option<u64>,
+			close_reason: Option<String>,
+		}
+		impl tracing::field::Visit for Event {
+			fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+				match field.name() {
+					"status" => self.status = Some(value),
+					"close_code" => self.close_code = Some(value),
+					_ => {},
+				}
+			}
+
+			fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+				if field.name() == "close_reason" {
+					self.close_reason = Some(format!("{value:?}"));
+				}
+			}
+		}
+		#[derive(Clone, Default)]
+		struct Capture(Arc<Mutex<Vec<Event>>>);
+		impl tracing::Subscriber for Capture {
+			fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+				*meta.level() <= tracing::Level::INFO
+			}
+
+			fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+				tracing::span::Id::from_u64(1)
+			}
+
+			fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+			fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+			fn event(&self, event: &tracing::Event<'_>) {
+				let mut fields = Event::default();
+				event.record(&mut fields);
+				if fields.status.is_some() || fields.close_code.is_some() {
+					self.0.lock().push(fields);
+				}
+			}
+
+			fn enter(&self, _: &tracing::span::Id) {}
+
+			fn exit(&self, _: &tracing::span::Id) {}
+		}
+
+		// With one subscriber in the process, a log call another test's thread
+		// makes first is cached as disabled for all; with two, each is asked.
+		let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+		let capture = Capture::default();
+		// The link's task runs on this thread too.
+		let _logging = tracing::subscriber::set_default(capture.clone());
+
+		let listener = TcpListener::bind("127.0.0.1:0").await.expect("listen");
+		let url = format!("http://{}", listener.local_addr().expect("address"));
+		let relaying = Relaying {
+			identity:   RelayIdentity::ephemeral_until(u64::MAX).expect("identity"),
+			target:     RelayTarget::new(url.parse().expect("relay URL")),
+			proxy:      ProxyMode::Off,
+			user_agent: None,
+		};
+		let _link = RelayLink::start(relaying, false).expect("relay link");
+		let serve = async {
+			let mut links = Vec::new();
+			for (challenge, code, reason) in
+				[(true, 1012, "relay restarting\nforged"), (false, 4001, "too early")]
+			{
+				let (stream, _) = listener.accept().await.expect("connection");
+				let (_, mut ws) = ServerBuilder::new().accept(stream).await.expect("upgrade");
+				if challenge {
+					let mut frame = BytesMut::new();
+					Frame::Challenge { nonce: [7; 32] }.encode(1, &mut frame);
+					let sent = ws::send(&mut ws, Message::binary(frame.freeze())).await;
+					sent.expect("the challenge");
+					let answer = ws::next(&mut ws).await.expect("open").expect("the answer");
+					assert!(answer.is_binary());
+				}
+				let code = CloseCode::try_from(code).expect("a close code");
+				let sent = ws::send(&mut ws, Message::close(Some(code), reason)).await;
+				sent.expect("the close");
+				links.push(ws);
+			}
+			let (mut refused, _) = listener.accept().await.expect("connection");
+			let mut head = Vec::new();
+			while !head.ends_with(b"\r\n\r\n") {
+				head.push(refused.read_u8().await.expect("the request"));
+			}
+			let answer = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+			refused.write_all(answer).await.expect("the refusal");
+			// The next dial comes after the refusal was logged.
+			listener.accept().await.expect("connection");
+			// Open until now, so no reset overtook what was sent.
+			(links, refused)
+		};
+		tokio::time::timeout(Duration::from_secs(20), serve)
+			.await
+			.expect("every dial comes");
+
+		let events = capture.0.lock().clone();
+		let [up, early, refused] = &events[..] else {
+			panic!("an event for each end, not:\n{events:?}");
+		};
+		assert_eq!(up.close_code, Some(1012));
+		let up_reason = up.close_reason.as_deref().expect("a reason");
+		assert!(
+			up_reason.contains("relay restarting\\nforged") && !up_reason.contains('\n'),
+			"{up_reason}"
+		);
+		assert_eq!(early.close_code, Some(4001));
+		assert!(
+			early
+				.close_reason
+				.as_deref()
+				.is_some_and(|r| r.contains("too early")),
+			"{early:?}"
+		);
+		assert_eq!(refused.status, Some(503));
+	}
+
+	/// However long a close reason is and whatever it holds, the log gets a
+	/// short piece of one line; a close frame without a code says nothing.
+	#[test]
+	fn a_close_reason_is_logged_short_and_escaped() {
+		use tokio_websockets::CloseCode;
+
+		let code = Some(CloseCode::try_from(1012).expect("a close code"));
+		let shown = |reason: &str| {
+			let close = CloseFrame::of(&Message::close(code, reason)).expect("a code");
+			assert_eq!(close.code, 1012);
+			close.shown_reason().map(|shown| format!("{shown:?}"))
+		};
+		assert_eq!(shown(""), None);
+		let hostile = shown("a\nb\r\u{1b}[31m\u{202e}\" status=200").expect("a reason");
+		assert!(hostile.chars().all(|c| c.is_ascii() && !c.is_control()), "{hostile}");
+		assert!(hostile.contains("\\\" status"), "it cannot end its own quotes: {hostile}");
+		let long = shown(&"\u{1}".repeat(123)).expect("a reason");
+		assert!(long.len() < 1000, "{} bytes", long.len());
+		let cut = CloseFrame::new(1012, &"é".repeat(5000));
+		assert_eq!(cut.reason.chars().count(), CloseFrame::MAX_REASON);
+		assert!(CloseFrame::of(&Message::close(None, "")).is_none());
 	}
 
 	/// A link that is down queues nothing, and one that comes up starts
