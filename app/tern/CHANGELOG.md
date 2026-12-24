@@ -13,6 +13,12 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+#### omp & agent chats
+
+- Clicking the file path on a folded tool call's line opened its output or did nothing, instead of opening the file
+
 ## 1.0.4
 
 ### Added

@@ -533,6 +533,26 @@
 		width: 12px;
 		height: 12px;
 	}
+	/* the path on a line opens its file, even when the line has nothing to unfold. While the path
+	   is hidden, clicks and taps go to the line. */
+	.sf-work-line-path {
+		border-radius: 4px;
+		pointer-events: none;
+		transition: color 0.15s var(--ease);
+	}
+	:is(.sf-work-line:hover, .sf-work-line.open, .sf-work-line.bare) .sf-work-line-path {
+		cursor: pointer;
+		pointer-events: auto;
+	}
+	.sf-work-line-path:is(:hover, :focus-visible) {
+		color: var(--t1);
+		transition-duration: 0s;
+	}
+	.sf-work-line-path:focus-visible {
+		outline: none;
+		background: var(--fill-3);
+	}
+	.sf-work-cmd:has(> .sf-work-line-path:focus-visible),
 	.sf-work-line:hover > .sf-work-row > :is(.sf-work-cmd, .sf-work-time, .sf-chev),
 	.sf-work-line:focus-visible > .sf-work-row > :is(.sf-work-cmd, .sf-work-time, .sf-chev),
 	.sf-work-line.open > .sf-work-row > :is(.sf-work-cmd, .sf-work-time, .sf-chev),
