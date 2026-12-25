@@ -17368,7 +17368,13 @@ fn folded_read(props: &Value, body: bool) -> Pane {
 fn line_target(pane: &Pane, text: &str) -> NodeId {
 	let row = pane.child(work_line(pane, text), "sf-work-row");
 	let cmd = pane.child(row, "sf-work-cmd");
-	pane.app.ui.children(cmd).first().copied().expect("missing inner command span")
+	pane
+		.app
+		.ui
+		.children(cmd)
+		.first()
+		.copied()
+		.expect("missing inner command span")
 }
 
 /// Hovers `el` near its left edge, then clicks there holding `mods`.
@@ -17552,6 +17558,29 @@ fn tapping_where_the_path_is_hidden_toggles_the_step() {
 	// Touch has no hover, so a line that shows its intent keeps the path hidden.
 	let mut pane = folded_read(&json!({"target": "src/a.rs"}), true);
 	let at = pane.middle(line_target(&pane, "Look"));
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), []);
+	assert!(!folds(&pane, "t0"));
+}
+
+#[test]
+fn tapping_an_always_visible_path_opens_the_file_and_tapping_the_title_toggles_the_step() {
+	// Without an intent the path is always shown (`.sf-work-line.bare`), so a
+	// tap on it opens the file without unfolding; tapping the title unfolds the
+	// step.
+	let mut pane = folded_read(&json!({"intent": null, "target": "src/a.rs"}), true);
+	let line = work_line(&pane, "Read");
+	let at = pane.middle(line_target(&pane, "Read"));
+	pane.tap_at(at);
+	pane.sync();
+	pane.pass(FOLDED_MS);
+	assert_eq!(take_opened(&mut pane), [("src/a.rs".to_owned(), Modifiers::default())]);
+	assert!(folds(&pane, "t0"));
+
+	let title = pane.child(pane.child(line, "sf-work-row"), "sf-work-text");
+	let at = pane.middle(title);
 	pane.tap_at(at);
 	pane.sync();
 	pane.pass(FOLDED_MS);
