@@ -348,29 +348,22 @@ impl RelayError {
 }
 
 /// What a WebSocket close frame says. The reason is the sender's own text:
-/// it is cut to a bounded length here and must be escaped when shown.
+/// the protocol limits it to 123 bytes, but logs must still escape it.
 #[derive(Clone, Debug)]
 pub struct CloseFrame {
 	/// The close code (RFC 6455, section 7.4).
 	code:   u16,
-	/// The reason, at most [`CloseFrame::MAX_REASON`] characters; often
-	/// empty.
+	/// The reason, often empty.
 	reason: String,
 }
 
 impl CloseFrame {
-	/// A close frame allows 123 bytes for the reason (RFC 6455 §5.5.1).
-	const MAX_REASON: usize = 123;
-
-	fn new(code: u16, reason: &str) -> Self {
-		Self { code, reason: reason.chars().take(Self::MAX_REASON).collect() }
-	}
-
 	/// What `message` says; `None` when it is not a close message or
 	/// carries no code.
 	fn of(message: &Message) -> Option<Self> {
 		let (code, reason) = message.as_close()?;
-		(code != CloseCode::NO_STATUS_RECEIVED).then(|| Self::new(code.into(), reason))
+		(code != CloseCode::NO_STATUS_RECEIVED)
+			.then(|| Self { code: code.into(), reason: reason.to_owned() })
 	}
 
 	/// The reason for the log, quoted and escaped; `None` when empty.

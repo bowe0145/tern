@@ -2010,8 +2010,6 @@ mod tests {
 		assert!(hostile.contains("\\\" status"), "it cannot end its own quotes: {hostile}");
 		let long = shown(&"\u{1}".repeat(123)).expect("a reason");
 		assert!(long.len() < 1000, "{} bytes", long.len());
-		let cut = CloseFrame::new(1012, &"é".repeat(5000));
-		assert_eq!(cut.reason.chars().count(), CloseFrame::MAX_REASON);
 		assert!(CloseFrame::of(&Message::close(None, "")).is_none());
 	}
 
