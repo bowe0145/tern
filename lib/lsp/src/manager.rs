@@ -3,6 +3,7 @@
 
 use std::{
 	borrow::Cow,
+	collections::VecDeque,
 	ffi::{OsStr, OsString},
 	path::{Path, PathBuf},
 	sync::{Arc, Weak},
@@ -17,7 +18,7 @@ use stencil_thread::Qos;
 
 use crate::{
 	LspError,
-	client::{LspClient, ServerEvent},
+	client::{LspClient, ServerEvent, StartupError},
 	registry::{language_id_for_text, resolve_server, server_group},
 	types::{Diagnostic, LspConfig, ServerCapabilities, ServerStatus},
 	uri::uri_to_path,
@@ -25,6 +26,9 @@ use crate::{
 
 const MAX_RESTARTS: usize = 3;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
+/// Bounds remembered failures so visiting many workspaces cannot accumulate
+/// history forever.
+const MAX_START_FAILURES: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ServerKey {
@@ -32,6 +36,12 @@ struct ServerKey {
 	workspace:         PathBuf,
 	/// One language's arguments/options cannot configure another's process.
 	override_language: Option<&'static str>,
+}
+
+#[derive(PartialEq)]
+enum FailureScope {
+	Group(String),
+	Server(ServerKey),
 }
 
 struct TrackedDoc {
@@ -103,12 +113,36 @@ struct Inner {
 	idle_wake:     Option<Sender<()>>,
 	next_instance: u64,
 	diagnostics:   HashMap<PathBuf, Vec<Diagnostic>>,
-	/// Last startup error per server group, so reopening files does not repeat
-	/// the warning.
-	start_errors:  HashMap<String, String>,
+	/// Host discovery is shared; launched servers can fail independently.
+	start_errors:  VecDeque<(FailureScope, String)>,
 }
 
 impl Inner {
+	fn record_failure(&mut self, scope: FailureScope, err: StartupError) -> (bool, String) {
+		let repeated = self.repeated_failure(scope, &err.cause);
+		let mut msg = err.cause;
+		if !err.stderr.is_empty() {
+			msg.push_str(": ");
+			msg.push_str(&err.stderr);
+		}
+		(repeated, msg)
+	}
+
+	fn repeated_failure(&mut self, scope: FailureScope, cause: &str) -> bool {
+		if let Some((_, previous)) = self.start_errors.iter_mut().find(|(s, _)| *s == scope) {
+			if previous == cause {
+				return true;
+			}
+			cause.clone_into(previous);
+		} else {
+			if self.start_errors.len() == MAX_START_FAILURES {
+				self.start_errors.pop_front();
+			}
+			self.start_errors.push_back((scope, cause.to_owned()));
+		}
+		false
+	}
+
 	fn wake_idle(&self) {
 		if let Some(wake) = &self.idle_wake {
 			let _ = wake.try_send(());
@@ -262,7 +296,7 @@ impl LspManager {
 				idle_wake: None,
 				next_instance: 1,
 				diagnostics: HashMap::default(),
-				start_errors: HashMap::default(),
+				start_errors: VecDeque::new(),
 			}),
 			out_tx,
 			out_rx,
@@ -757,10 +791,14 @@ impl LspManager {
 					match resolve_server(lang, &worker_key.workspace, &config, env.path(), &zed) {
 						Ok(spec) => {
 							let result = LspClient::start(&spec, env.vars(), tx, &stop)
-								.map_err(|err| err.to_string());
+								.map_err(|err| (FailureScope::Server(worker_key.clone()), err));
 							(spec.name, result)
 						},
-						Err(err) => (worker_key.group.clone(), Err(err)),
+						Err(cause) => {
+							let scope = FailureScope::Group(worker_key.group.clone());
+							let err = StartupError { cause, stderr: String::new() };
+							(worker_key.group.clone(), Err((scope, err)))
+						},
 					};
 				Self::serve(&owner, &worker_key, instance, lang, launch, &rx);
 			},
@@ -779,7 +817,7 @@ impl LspManager {
 		key: &ServerKey,
 		instance: u64,
 		lang: &'static str,
-		(name, launch): (String, Result<Arc<LspClient>, String>),
+		(name, launch): (String, Result<Arc<LspClient>, (FailureScope, StartupError)>),
 		rx: &Receiver<ServerEvent>,
 	) {
 		{
@@ -793,9 +831,15 @@ impl LspManager {
 				return;
 			}
 			inner.servers.get_mut(key).expect("current instance").name = name;
+			// Discovery can recover even when initialization fails.
+			if !matches!(&launch, Err((FailureScope::Group(_), _))) {
+				inner.start_errors.retain(|(scope, _)| match scope {
+					FailureScope::Group(group) => group != &key.group,
+					FailureScope::Server(server) => server != key || launch.is_err(),
+				});
+			}
 			match launch {
 				Ok(client) => {
-					inner.start_errors.remove(&key.group);
 					for (path, doc) in &inner.docs {
 						if doc.server.as_ref() == Some(key) {
 							let _ = client.did_open(path, doc.language, doc.version, &doc.text);
@@ -804,12 +848,12 @@ impl LspManager {
 					let slot = inner.servers.get_mut(key).expect("current instance");
 					slot.state = State::Running(client);
 				},
-				Err(msg) => {
-					if inner.start_errors.get(&key.group) == Some(&msg) {
+				Err((scope, err)) => {
+					let (repeated, msg) = inner.record_failure(scope, err);
+					if repeated {
 						tracing::debug!(server = %key.group, error = %msg, "LSP server failed to start again");
 					} else {
 						tracing::warn!(server = %key.group, error = %msg, "LSP server failed to start");
-						inner.start_errors.insert(key.group.clone(), msg.clone());
 					}
 					inner.servers.get_mut(key).expect("current instance").state = State::Failed(msg);
 					mgr.publish_group(&inner, key);
@@ -896,4 +940,23 @@ impl Drop for LspManager {
 	fn drop(&mut self) {
 		self.shutdown_all();
 	}
+}
+
+#[test]
+fn stderr_changes_the_message_not_the_warning_identity() {
+	let mgr = LspManager::new(LspConfig::default());
+	let mut inner = mgr.inner.lock();
+	let mut fail = |cause: &str, stderr: &str| {
+		let key = ServerKey {
+			group:             "ts".into(),
+			workspace:         "/a".into(),
+			override_language: None,
+		};
+		let err = StartupError { cause: cause.into(), stderr: stderr.into() };
+		inner.record_failure(FailureScope::Server(key), err)
+	};
+	assert_eq!(fail("failed", "pid 1"), (false, "failed: pid 1".into()));
+	assert_eq!(fail("failed", "pid 2"), (true, "failed: pid 2".into()));
+	assert_eq!(fail("failed", ""), (true, "failed".into()));
+	assert_eq!(fail("changed", ""), (false, "changed".into()));
 }

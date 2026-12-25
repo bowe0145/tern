@@ -851,10 +851,15 @@ fn run_tests() {
 /// for the program again. Only news about it is worth a warning.
 fn repeated_start_failures(dir: &Path, exe: &Path) {
 	let workspace = dir.join("late");
-	std::fs::create_dir_all(&workspace).unwrap();
-	std::fs::write(workspace.join("package.json"), "{}").unwrap();
+	let other_workspace = dir.join("late-other");
+	for workspace in [&workspace, &other_workspace] {
+		std::fs::create_dir_all(workspace).unwrap();
+		std::fs::write(workspace.join("package.json"), "{}").unwrap();
+	}
 	let refuse = workspace.join("fail-initialize");
 	let file = workspace.join("main.ts");
+	let other_refuse = other_workspace.join("fail-initialize");
+	let other_file = other_workspace.join("main.ts");
 	let program = dir.join(format!("late-server{}", std::env::consts::EXE_SUFFIX));
 	let mut cfg = LspConfig { enabled: true, idle_timeout_secs: 0, ..LspConfig::default() };
 	cfg.servers.insert(
@@ -863,35 +868,56 @@ fn repeated_start_failures(dir: &Path, exe: &Path) {
 	);
 	let mgr = LspManager::with_host_env(cfg, test_env);
 	// Opens and closes the file; its server must fail with `error` each time.
-	let fail = |error: &str| {
-		mgr.did_open(file.clone(), 1, Rope::from("const x = 1"));
-		let failed = await_status(&mgr, &file, |s| !matches!(s, ServerStatus::Starting));
+	let fail = |file: &Path, error: &str| {
+		mgr.did_open(file.to_owned(), 1, Rope::from("const x = 1"));
+		let failed = await_status(&mgr, file, |s| !matches!(s, ServerStatus::Starting));
 		assert!(
 			matches!(&failed.status, ServerStatus::Error(msg) if msg.contains(error)),
 			"{:?}",
 			failed.status
 		);
-		mgr.did_close(&file);
+		mgr.did_close(file);
 		let logged = failed_starts();
 		assert_eq!(logged.len(), 1, "{logged:?}");
 		assert!(logged[0].1.contains(error), "{logged:?}");
 		logged[0].0
 	};
 	failed_starts();
-	assert_eq!([(); 3].map(|()| fail("not found")), [Level::WARN, Level::DEBUG, Level::DEBUG]);
+	assert_eq!([(); 3].map(|()| fail(&file, "not found")), [
+		Level::WARN,
+		Level::DEBUG,
+		Level::DEBUG
+	]);
+	// Executable discovery is group-wide: another workspace looking for the
+	// same missing program repeats the same news.
+	assert_eq!([(); 2].map(|()| fail(&other_file, "not found")), [Level::DEBUG, Level::DEBUG]);
 
-	// The installed program is found on the next open; its own error is new.
+	// The installed program is found on the next open; its own error is new in
+	// every workspace, and repeats only where it already happened.
 	std::fs::write(&refuse, "").unwrap();
+	std::fs::write(&other_refuse, "").unwrap();
 	std::fs::copy(exe, &program).unwrap();
-	assert_eq!([(); 2].map(|()| fail("workspace unavailable")), [Level::WARN, Level::DEBUG]);
+	assert_eq!([(); 2].map(|()| fail(&file, "workspace unavailable")), [Level::WARN, Level::DEBUG]);
+	assert_eq!([(); 2].map(|()| fail(&other_file, "workspace unavailable")), [
+		Level::WARN,
+		Level::DEBUG
+	]);
 
-	// A successful run makes the same error news again.
+	// Discovery recovered even though neither workspace initialized.
+	std::fs::remove_file(&program).unwrap();
+	assert_eq!(fail(&file, "not found"), Level::WARN);
+	assert_eq!(fail(&other_file, "not found"), Level::DEBUG);
+	std::fs::copy(exe, &program).unwrap();
+
+	// A successful run makes the same error news again in its own workspace;
+	// another workspace still remembers the failure.
 	std::fs::remove_file(&refuse).unwrap();
 	mgr.did_open(file.clone(), 1, Rope::from("const x = 1"));
 	await_status(&mgr, &file, |s| matches!(s, ServerStatus::Ready));
 	mgr.did_close(&file);
+	assert_eq!(fail(&other_file, "workspace unavailable"), Level::DEBUG);
 	std::fs::write(&refuse, "").unwrap();
-	assert_eq!([(); 2].map(|()| fail("workspace unavailable")), [Level::WARN, Level::DEBUG]);
+	assert_eq!([(); 2].map(|()| fail(&file, "workspace unavailable")), [Level::WARN, Level::DEBUG]);
 	mgr.shutdown_all();
 }
 
