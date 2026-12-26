@@ -238,12 +238,12 @@ impl LspClient {
 							Ok(_) => {
 								let msg = line.trim_end();
 								if !msg.is_empty() {
-									tracing::debug!(server = %srv_name, stderr = %msg, "LSP stderr");
 									if let Some(tail) = tail.upgrade() {
 										let mut tail = tail.lock();
 										tail.clear();
 										tail.extend(msg.chars().take(512));
 									}
+									tracing::debug!(server = %srv_name, stderr = %msg, "LSP stderr");
 								}
 							},
 						}

@@ -118,6 +118,13 @@ struct Inner {
 }
 
 impl Inner {
+	fn is_current(&self, key: &ServerKey, instance: u64) -> bool {
+		self
+			.servers
+			.get(key)
+			.is_some_and(|slot| slot.instance == instance)
+	}
+
 	fn record_failure(&mut self, scope: FailureScope, err: StartupError) -> (bool, String) {
 		let repeated = self.repeated_failure(scope, &err.cause);
 		let mut msg = err.cause;
@@ -790,6 +797,18 @@ impl LspManager {
 				let launch =
 					match resolve_server(lang, &worker_key.workspace, &config, env.path(), &zed) {
 						Ok(spec) => {
+							// A later lookup can fail while this server is
+							// initializing.
+							{
+								let Some(mgr) = owner.upgrade() else { return };
+								let mut inner = mgr.inner.lock();
+								if !inner.is_current(&worker_key, instance) {
+									return;
+								}
+								inner.start_errors.retain(
+									|(scope, _)| !matches!(scope, FailureScope::Group(g) if g == &worker_key.group),
+								);
+							}
 							let result = LspClient::start(&spec, env.vars(), tx, &stop)
 								.map_err(|err| (FailureScope::Server(worker_key.clone()), err));
 							(spec.name, result)
@@ -823,23 +842,15 @@ impl LspManager {
 		{
 			let Some(mgr) = owner.upgrade() else { return };
 			let mut inner = mgr.inner.lock();
-			if !inner
-				.servers
-				.get(key)
-				.is_some_and(|slot| slot.instance == instance)
-			{
+			if !inner.is_current(key, instance) {
 				return;
 			}
 			inner.servers.get_mut(key).expect("current instance").name = name;
-			// Discovery can recover even when initialization fails.
-			if !matches!(&launch, Err((FailureScope::Group(_), _))) {
-				inner.start_errors.retain(|(scope, _)| match scope {
-					FailureScope::Group(group) => group != &key.group,
-					FailureScope::Server(server) => server != key || launch.is_err(),
-				});
-			}
 			match launch {
 				Ok(client) => {
+					inner.start_errors.retain(
+						|(scope, _)| !matches!(scope, FailureScope::Server(server) if server == key),
+					);
 					for (path, doc) in &inner.docs {
 						if doc.server.as_ref() == Some(key) {
 							let _ = client.did_open(path, doc.language, doc.version, &doc.text);
@@ -865,11 +876,7 @@ impl LspManager {
 		while let Ok(ev) = rx.recv() {
 			let Some(mgr) = owner.upgrade() else { return };
 			let mut inner = mgr.inner.lock();
-			if !inner
-				.servers
-				.get(key)
-				.is_some_and(|slot| slot.instance == instance)
-			{
+			if !inner.is_current(key, instance) {
 				return;
 			}
 			match ev {
@@ -943,20 +950,32 @@ impl Drop for LspManager {
 }
 
 #[test]
-fn stderr_changes_the_message_not_the_warning_identity() {
+fn changed_start_failure_warns_once_for_the_same_scope() {
 	let mgr = LspManager::new(LspConfig::default());
 	let mut inner = mgr.inner.lock();
-	let mut fail = |cause: &str, stderr: &str| {
-		let key = ServerKey {
-			group:             "ts".into(),
-			workspace:         "/a".into(),
-			override_language: None,
-		};
-		let err = StartupError { cause: cause.into(), stderr: stderr.into() };
-		inner.record_failure(FailureScope::Server(key), err)
+	let mut fail = |cause: &str| {
+		inner.record_failure(FailureScope::Group("ts".into()), StartupError {
+			cause:  cause.into(),
+			stderr: String::new(),
+		})
 	};
-	assert_eq!(fail("failed", "pid 1"), (false, "failed: pid 1".into()));
-	assert_eq!(fail("failed", "pid 2"), (true, "failed: pid 2".into()));
-	assert_eq!(fail("failed", ""), (true, "failed".into()));
-	assert_eq!(fail("changed", ""), (false, "changed".into()));
+	assert_eq!(fail("not found"), (false, "not found".into()));
+	assert_eq!(fail("permission denied"), (false, "permission denied".into()));
+	assert_eq!(fail("permission denied"), (true, "permission denied".into()));
+}
+
+#[test]
+fn start_failures_evict_the_oldest_scope_even_if_repeated() {
+	let mgr = LspManager::new(LspConfig::default());
+	let mut inner = mgr.inner.lock();
+	let mut repeat =
+		|id: usize| inner.repeated_failure(FailureScope::Group(id.to_string()), "missing");
+	for id in 0..64 {
+		assert!(!repeat(id));
+	}
+	assert!(repeat(0));
+	assert!(!repeat(64));
+	assert!(repeat(1));
+	assert!(repeat(64));
+	assert!(!repeat(0));
 }
