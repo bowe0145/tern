@@ -136,18 +136,14 @@ impl App {
 						if let Some(place) = renewal {
 							self.renewed(&r.session_id, place);
 						}
-						let agent = &self.launch.agent;
-						let default = if agent.id == "agy"
-							&& agent.source == Source::BuiltIn
-							&& (self.session.started || self.launch.model.is_none())
-						{
+						let settings = if self.agy() {
 							std::env::home_dir()
 								.filter(|home| home.is_absolute())
-								.and_then(|home| crate::agy::default_model(&home))
+								.and_then(|home| crate::agy::settings(&home))
 						} else {
 							None
 						};
-						self.adopt(ui, r.session_id, r.modes, r.config_options, default.as_deref());
+						self.adopt(ui, r.session_id, r.modes, r.config_options, settings);
 					},
 					Err(err) => self.malformed("session/new", &err),
 				}

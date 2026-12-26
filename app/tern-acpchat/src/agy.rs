@@ -25,17 +25,17 @@ const POLL: Duration = Duration::from_millis(500);
 const DISCOVERY: u8 = 30;
 const SETTLE: u8 = 10;
 
-/// The CLI's saved selection can be an ACP id or a display name, including
-/// a thinking level. Absence or a malformed file leaves the agent in charge.
-pub(crate) fn default_model(home: &Path) -> Option<String> {
-	#[derive(Deserialize)]
-	struct Settings {
-		model: String,
-	}
+/// `agy acp` can start a new session with different defaults than the CLI.
+#[derive(Deserialize)]
+pub(crate) struct Settings {
+	pub model: Option<String>,
+	#[serde(rename = "agentMode")]
+	pub mode:  Option<String>,
+}
+
+pub(crate) fn settings(home: &Path) -> Option<Settings> {
 	let bytes = std::fs::read(home.join(".gemini/antigravity-cli/settings.json")).ok()?;
-	let settings: Settings = serde_json::from_slice(&bytes).ok()?;
-	let model = settings.model.trim();
-	(!model.is_empty()).then(|| model.to_owned())
+	serde_json::from_slice(&bytes).ok()
 }
 
 /// One batch of new records and the child's current state (`Pending` if

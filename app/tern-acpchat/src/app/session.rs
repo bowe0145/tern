@@ -635,7 +635,7 @@ impl App {
 		id: acp::SessionId,
 		modes: Option<acp::SessionModeState>,
 		config: Option<Vec<acp::SessionConfigOption>>,
-		default_model: Option<&str>,
+		settings: Option<crate::agy::Settings>,
 	) {
 		ui.raw(&osc::session(&self.launch.agent.id, &id.0));
 		// A load already reset the transcript before its replay. A new
@@ -687,13 +687,29 @@ impl App {
 		self.sign_in.signed_out = false;
 		self.index_session(None);
 		self.ask_quota();
-		if let Some(saved) = default_model
+		if let Some(settings) = &settings
+			&& (self.session.started || self.launch.model.is_none())
+			&& let Some(saved) = settings
+				.model
+				.as_deref()
+				.map(str::trim)
+				.filter(|s| !s.is_empty())
 			&& let Some((model, effort)) =
 				saved_model(&self.transcript.session.config, self.session.legacy.as_ref(), saved)
 		{
 			// A launch override has precedence over the CLI's stored level.
 			let effort = effort.filter(|_| self.session.started || self.launch.effort.is_none());
 			self.switch_model(model, effort);
+		}
+		if let Some(settings) = settings
+			&& (self.session.started || self.launch.mode.is_none())
+			&& let Some(mode) = settings.mode
+			&& let Some((id, value, false)) = config_pick(
+				&self.transcript.session.config,
+				&acp::SessionConfigOptionCategory::Mode,
+				mode.trim(),
+			) {
+			self.set_config(id, acp::SessionConfigOptionValue::value_id(value));
 		}
 		if !self.session.started {
 			self.session.started = true;

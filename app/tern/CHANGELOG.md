@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- New Antigravity chats now use the mode saved in `agy` unless you specify `--mode`
+
 ## 1.0.4
 
 ### Added

@@ -481,7 +481,10 @@ fn saved_antigravity_model_resolves_orchestrators_and_separate_effort() {
 	std::fs::create_dir_all(&folder).expect("settings folder");
 	let path = folder.join("settings.json");
 	std::fs::write(&path, r#"{"model":" Orchestrator (Neon) ","other":true}"#).expect("settings");
-	let saved = crate::agy::default_model(dir.path()).expect("model");
+	let saved = crate::agy::settings(dir.path())
+		.expect("settings")
+		.model
+		.expect("model");
 	let config: Vec<acp::SessionConfigOption> = serde_json::from_value(json!([
 		{"id":"model","name":"Model","category":"model","type":"select","currentValue":"neon",
 		"options":[{"value":"neon","name":"Gemini Neon"},{"value":"orch","name":"Orchestrator (Neon)"}]},
@@ -491,13 +494,13 @@ fn saved_antigravity_model_resolves_orchestrators_and_separate_effort() {
 	.expect("options");
 	let pick = |s: &str| saved_model(&config, None, s);
 	assert!(
-		matches!(pick(&saved), Some((crate::overlay::ModelChoice::Config(_, id), None)) if &*id.0 == "orch")
+		matches!(pick(saved.trim()), Some((crate::overlay::ModelChoice::Config(_, id), None)) if &*id.0 == "orch")
 	);
 	assert!(matches!(pick("Gemini Neon (XHigh)"), Some((_, Some(id))) if &*id.0 == "xhigh"));
 	assert!(pick("Gemini Neon (Low)").is_none());
 	assert!(pick("Retired").is_none());
 	std::fs::write(path, "{").expect("incomplete settings");
-	assert!(crate::agy::default_model(dir.path()).is_none());
+	assert!(crate::agy::settings(dir.path()).is_none());
 }
 
 #[test]
@@ -1244,6 +1247,38 @@ fn agy_session() -> Value {
 }
 
 #[test]
+fn saved_antigravity_mode_precedes_the_prompt_but_not_an_explicit_mode() {
+	let home = tempfile::tempdir().expect("home");
+	let folder = home.path().join(".gemini/antigravity-cli");
+	std::fs::create_dir_all(&folder).expect("settings folder");
+	std::fs::write(folder.join("settings.json"), r#"{"agentMode":"auto"}"#).expect("settings");
+	for (explicit, expected) in [(None, "auto"), (Some("plan"), "plan")] {
+		let mut chat = Chat::agy();
+		chat.app.launch.mode = explicit.map(str::to_owned);
+		chat.app.launch.prompt = Some("hi".to_owned());
+		let options = json!([{
+			"id":"mode", "name":"Mode", "category":"mode", "type":"select",
+			"currentValue":"default", "options":[
+				{"value":"default","name":"Default"}, {"value":"auto","name":"Auto"},
+				{"value":"plan","name":"Plan"}]
+		}]);
+		chat.app.adopt(
+			&mut chat.ui,
+			acp::SessionId::new("s1"),
+			None,
+			Some(serde_json::from_value(options.clone()).expect("options")),
+			crate::agy::settings(home.path()),
+		);
+		assert_eq!(chat.sent(1), ["session/set_config_option"]);
+		let params = &chat.wire(1)[0]["params"];
+		assert_eq!(params["configId"], "mode");
+		assert_eq!(params["value"], expected);
+		chat.reply(|p| matches!(p, Pending::SetConfig { .. }), Ok(json!({"configOptions": options})));
+		assert_eq!(chat.prompted(1), ["hi"]);
+	}
+}
+
+#[test]
 fn a_saved_antigravity_model_lands_before_the_launch_prompt() {
 	let session = agy_session();
 	let config: Vec<acp::SessionConfigOption> =
@@ -1253,9 +1288,10 @@ fn a_saved_antigravity_model_lands_before_the_launch_prompt() {
 	chat.app.launch.prompt = Some("hi".to_owned());
 	chat.app.session.legacy = legacy::Models::from_response(&session);
 	let id = acp::SessionId::new("s1");
+	let settings = crate::agy::Settings { model: Some("Gemini 4 Neon (XHigh)".into()), mode: None };
 	chat
 		.app
-		.adopt(&mut chat.ui, id, None, Some(config), Some("Gemini 4 Neon (XHigh)"));
+		.adopt(&mut chat.ui, id, None, Some(config), Some(settings));
 	// The model goes first, and the prompt waits for it and for the thinking
 	// level, which only goes once the model is set.
 	assert_eq!(chat.sent(1), ["session/set_config_option"]);
